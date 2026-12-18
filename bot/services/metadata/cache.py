@@ -134,18 +134,40 @@ def is_invalid_movie_title(title: str, caption: str = "") -> bool:
 
     # 2. Conversational sentence markers (must use word boundaries, never substring match)
     has_year = bool(re.search(r"\b(19\d\d|20\d\d)\b", t_clean))
+    cap_str = str(caption or "")
+    has_caption_year = bool(re.search(r"\b(19\d\d|20\d\d)\b", cap_str))
+    has_any_year = has_year or has_caption_year
     if not has_year:
         if re.search(r"\b(stay tuned|tunggu update|tunggu update selanjutnya)\b", t_lower):
             return True
         if re.search(r"\b(nih|yuk|dong)\b", t_lower) and re.search(r"\b(guys|kawan|min|admin|halo|tonton|nonton)\b", t_lower):
             return True
 
-    # 3. Very long non-movie paragraphs without a release year
-    if len(t_clean) > 85 and not has_year:
-        return True
+    # 3. Very long non-movie paragraphs without a release year.
+    # Jangan tolak judul film panjang (mis. >85 karakter atau format Yang.Patah.Tumbuh...)
+    # kecuali benar-benar berbentuk kalimat percakapan/pengumuman tanpa sinyal film.
+    if len(t_clean) > 85 and not has_any_year:
+        has_movie_cue = bool(
+            re.search(r"🎬|(?:Tahun|Genre|Kualitas|Durasi|Sutradara)\s*:", cap_str, re.I)
+            or re.search(r"\.(?:mp4|mkv|avi|webm|mov)\b", t_clean, re.I)
+            or re.search(r"\b(?:2160p|1080p|720p|480p|360p|web[\.\-_ ]?dl|webrip|bluray|hdrip)\b", t_lower)
+            or re.fullmatch(r"[A-Za-z0-9']+(?:[\._][A-Za-z0-9']+){3,}", t_clean)
+        )
+        if not has_movie_cue:
+            prose_markers = len(re.findall(
+                r"\b(saya|aku|kamu|kalian|tolong|silakan|mohon|terima kasih|maaf|admin|guys|teman|nonton yuk|jangan lupa|sudah|belum|akan)\b",
+                t_lower,
+            ))
+            looks_like_prose = (
+                len(t_clean) > 140
+                or prose_markers >= 2
+                or bool(re.search(r"[!?]\s+[A-Za-z]|\.\s+[a-z]", t_clean))
+            )
+            if looks_like_prose:
+                return True
 
     # 4. Caption contains explicit catalog marker
-    cap_lower = (caption or "").lower()
+    cap_lower = cap_str.lower()
     if any(k in cap_lower for k in ("katalog resmi", "katalog koleksi film", "katalog & daftar isi", "pusat streaming & download")):
         return True
 

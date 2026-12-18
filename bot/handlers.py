@@ -41,7 +41,7 @@ from .services.metadata.homepage import (
 )
 from .services.metadata.rich_post import (
     async_send_rich_article_post, build_rich_article_payload, async_delete_channel_post,
-    _quality_rank
+    _quality_rank, get_last_rich_post_error
 )
 from .services.metadata.cache import (
     WIB, get_next_prime_time_slots, normalize_movie_title_and_year, is_invalid_movie_title
@@ -5641,7 +5641,8 @@ def parse_movie_from_channel_message(msg: Message) -> Optional[Dict[str, Any]]:
     plain = re.sub(r"<[^>]+>", "", caption).strip() if caption else ""
 
     # Instant rejection for non-movie posts, announcements, and pinned catalog messages
-    if is_invalid_movie_title(plain[:60], caption):
+    first_check_line = plain.splitlines()[0][:200] if plain else ""
+    if is_invalid_movie_title(first_check_line, caption):
         return None
 
     media = msg.video or msg.document or msg.photo
@@ -5703,7 +5704,7 @@ def parse_movie_from_channel_message(msg: Message) -> Optional[Dict[str, Any]]:
                 if not is_invalid_movie_title(first_line, plain):
                     parsed_line = _engine.parser.parse(first_line)
                     cand_title = parsed_line.get("title")
-                    if cand_title and not is_invalid_movie_title(cand_title):
+                    if cand_title and not is_invalid_movie_title(cand_title, plain):
                         title = cand_title
                         if not year and parsed_line.get("year"):
                             year = parsed_line["year"]
@@ -5715,7 +5716,7 @@ def parse_movie_from_channel_message(msg: Message) -> Optional[Dict[str, Any]]:
         if file_name:
             parsed = _engine.parser.parse(file_name)
             cand_title = parsed.get("title")
-            if cand_title and not is_invalid_movie_title(cand_title):
+            if cand_title and not is_invalid_movie_title(cand_title, plain or file_name):
                 title = cand_title
                 if not year and parsed.get("year"):
                     year = parsed.get("year")
@@ -7702,6 +7703,7 @@ async def publish_video_to_channel(
                     def __init__(self, mid, cid=None):
                         self.id = mid
                         self.chat_id = cid
+                        self._is_rich_post = True
                 chat_id_res = result.get("chat", {}).get("id") if isinstance(result.get("chat"), dict) else None
                 sent_channel = _RichMsg(result["message_id"], chat_id_res)
                 rich_post_success = True
@@ -7710,9 +7712,15 @@ async def publish_video_to_channel(
             elif result and result.get("_timed_out"):
                 rich_post_timed_out = True
                 _record_rich_outcome(False)
+            else:
+                rich_err_detail = get_last_rich_post_error()
+                if rich_err_detail:
+                    _engine.cache.set_setting("last_rich_post_error", rich_err_detail[:400])
+                _record_rich_outcome(False)
         except Exception as rich_err:
             logger.info(f"sendRichMessage not available or failed, falling back to legacy: {rich_err}")
             rich_post_success = False
+            _engine.cache.set_setting("last_rich_post_error", str(rich_err)[:400])
             _record_rich_outcome(False)
 
     if rich_post_timed_out:
@@ -9813,7 +9821,11 @@ async def handle_post_callback(client: Client, call: CallbackQuery):
 
         clean_wm = wm.lstrip("@").strip()
         post_link = f"https://t.me/{clean_wm}/{sent_channel.id}" if sent_channel else f"https://t.me/{clean_wm}"
-        mode_label = "Format Artikel Interaktif (Rich Article Post)"
+        if sent_channel and getattr(sent_channel, "_is_rich_post", False):
+            mode_label = "Format Artikel Interaktif (Rich Article Post)"
+        else:
+            last_err = _engine.cache.get_setting("last_rich_post_error", "")
+            mode_label = f"Format Standar (Fallback — Rich Post ditolak: {last_err[:80]})" if last_err else "Format Standar (Fallback)"
 
         await call.message.reply_text(
             f"✅ <b>Berhasil Diposting ke {wm}!</b>\n\n"
@@ -10615,7 +10627,8 @@ async def auto_sync_edited_movie_post(client: Client, msg: Message):
 
     try:
         msg_text = getattr(msg, "text", "") or getattr(msg, "caption", "") or ""
-        if is_invalid_movie_title(msg_text[:60], msg_text):
+        first_msg_line = msg_text.splitlines()[0][:200] if msg_text else ""
+        if is_invalid_movie_title(first_msg_line, msg_text):
             return
         if any(h in msg_text for h in ("KATALOG KOLEKSI FILM", "KATALOG & DAFTAR ISI", "PUSAT FILM INDONESIA")):
             return
@@ -10651,7 +10664,8 @@ async def auto_sync_new_channel_post(client: Client, msg: Message):
 
     try:
         msg_text = getattr(msg, "text", "") or getattr(msg, "caption", "") or ""
-        if is_invalid_movie_title(msg_text[:60], msg_text):
+        first_msg_line = msg_text.splitlines()[0][:200] if msg_text else ""
+        if is_invalid_movie_title(first_msg_line, msg_text):
             return
         if any(h in msg_text for h in ("KATALOG KOLEKSI FILM", "KATALOG & DAFTAR ISI", "PUSAT FILM INDONESIA")):
             return

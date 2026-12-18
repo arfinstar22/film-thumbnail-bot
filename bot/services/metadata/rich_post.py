@@ -759,6 +759,14 @@ def build_rich_article_payload(
     return payload
 
 
+_LAST_RICH_POST_ERROR: str = ""
+
+
+def get_last_rich_post_error() -> str:
+    """Return the last error string recorded by async_send_rich_article_post."""
+    return _LAST_RICH_POST_ERROR
+
+
 def _download_photo_bytes(
     url: str,
     timeout: int = 10,
@@ -847,9 +855,15 @@ async def async_send_rich_article_post(
     def _is_http_url(val: Any) -> bool:
         return isinstance(val, str) and val.startswith(("http://", "https://"))
 
+    global _LAST_RICH_POST_ERROR
+    _LAST_RICH_POST_ERROR = ""
+
     def _build_filtered_payload(
         drop_urls: set,
         allowed_http_urls: Optional[set] = None,
+        include_banner: bool = True,
+        include_poster: bool = True,
+        include_variants: bool = True,
     ) -> Dict[str, Any]:
         def _keep(u: Any) -> bool:
             if not u:
@@ -860,8 +874,8 @@ async def async_send_rich_article_post(
                 return False
             return True
 
-        b_src = banner_file_id_or_url if _keep(banner_file_id_or_url) else None
-        p_src = poster_file_id_or_url if _keep(poster_file_id_or_url) else None
+        b_src = banner_file_id_or_url if (include_banner and _keep(banner_file_id_or_url)) else None
+        p_src = poster_file_id_or_url if (include_poster and _keep(poster_file_id_or_url)) else None
         meta_copy = metadata
         if (drop_urls or allowed_http_urls is not None) and isinstance(metadata, dict):
             meta_copy = dict(metadata)
@@ -871,7 +885,7 @@ async def async_send_rich_article_post(
                 meta_copy["gallery_images"] = [
                     u for u in meta_copy["gallery_images"] if _keep(u)
                 ]
-        return build_rich_article_payload(
+        p = build_rich_article_payload(
             chat_id=chat_id,
             metadata=meta_copy,
             watermark=watermark,
@@ -881,8 +895,9 @@ async def async_send_rich_article_post(
             reply_markup=reply_markup,
             protect_content=protect_content,
             disable_notification=disable_notification,
-            video_variants=video_variants,
+            video_variants=video_variants if include_variants else None,
         )
+        return p
 
     payload = _build_filtered_payload(set())
 
@@ -911,16 +926,20 @@ async def async_send_rich_article_post(
                 logger.warning(f"sendRichMessage: gagal unduh foto eksternal {u}; dilewati agar Rich Post tetap terkirim.")
                 failed_urls.add(u)
 
+    def _apply_attaches(p: Dict[str, Any]) -> Dict[str, Any]:
+        if url_to_attach:
+            for item in p.get("rich_message", {}).get("media") or []:
+                m = item.get("media") or {}
+                target = m.get("media")
+                if m.get("type") == "photo" and target in url_to_attach:
+                    m["media"] = url_to_attach[target]
+        return p
+
     if failed_urls:
         # Rebuild tanpa URL yang gagal dan jangan tarik URL HTTP baru yang belum diunduh
         payload = _build_filtered_payload(failed_urls, allowed_http_urls=set(url_to_attach.keys()))
 
-    if url_to_attach:
-        for item in payload.get("rich_message", {}).get("media") or []:
-            m = item.get("media") or {}
-            target = m.get("media")
-            if m.get("type") == "photo" and target in url_to_attach:
-                m["media"] = url_to_attach[target]
+    payload = _apply_attaches(payload)
 
     def _active_attachments(p: Dict[str, Any]) -> Dict[str, Tuple[str, str, bytes]]:
         referenced = set()
@@ -971,43 +990,120 @@ async def async_send_rich_article_post(
             return True
         return "timed out" in str(exc).lower()
 
-    async def _attempt_send(p: Dict[str, Any]) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
-        try:
-            res = await asyncio.to_thread(_sync_request, p)
-            if res and res.get("ok"):
-                logger.info(f"sendRichMessage successful: msg_id={res['result'].get('message_id')}")
-                return res.get("result"), None
-            err_desc = str(res.get("description") if isinstance(res, dict) else res)
-            logger.warning(f"sendRichMessage returned error: {res}")
-            return None, err_desc
-        except urllib.error.HTTPError as he:
-            body_err = he.read().decode("utf-8", errors="ignore")
-            logger.warning(f"sendRichMessage HTTP {he.code}: {body_err}")
-            return None, body_err
-        except Exception as e:
-            logger.warning(f"sendRichMessage failed: {e}")
-            if _is_timeout_error(e):
-                # Read timeout terjadi SETELAH request dikirim ke Telegram; server Telegram
-                # kemungkinan besar tetap menerbitkan Rich Post. Jangan return None agar
-                # caller tidak jatuh ke fallback legacy (mencegah postingan double).
-                return {"_timed_out": True, "_error": str(e)}, str(e)
-            return None, str(e)
+    def _is_transient_http(code: int, body_err: str) -> Optional[float]:
+        if code == 429:
+            try:
+                parsed = json.loads(body_err)
+                ra = parsed.get("parameters", {}).get("retry_after")
+                if ra is not None:
+                    return min(max(float(ra), 1.0), 10.0)
+            except Exception:
+                pass
+            return 2.0
+        if code in (500, 502, 503, 504):
+            return 1.5
+        return None
 
-    res_msg, err_msg = await _attempt_send(payload)
+    async def _attempt_send(p: Dict[str, Any]) -> Tuple[Optional[Dict[str, Any]], Optional[str], Optional[int]]:
+        max_transient_tries = 2
+        for attempt in range(max_transient_tries):
+            try:
+                res = await asyncio.to_thread(_sync_request, p)
+                if res and res.get("ok"):
+                    logger.info(f"sendRichMessage successful: msg_id={res['result'].get('message_id')}")
+                    return res.get("result"), None, 200
+                err_desc = str(res.get("description") if isinstance(res, dict) else res)
+                err_code = res.get("error_code") if isinstance(res, dict) else None
+                logger.warning(f"sendRichMessage returned error: {res}")
+                return None, err_desc, err_code
+            except urllib.error.HTTPError as he:
+                body_err = he.read().decode("utf-8", errors="ignore")
+                logger.warning(f"sendRichMessage HTTP {he.code}: {body_err}")
+                wait_sec = _is_transient_http(he.code, body_err)
+                if wait_sec is not None and attempt + 1 < max_transient_tries:
+                    await asyncio.sleep(wait_sec)
+                    continue
+                return None, body_err, he.code
+            except Exception as e:
+                logger.warning(f"sendRichMessage failed: {e}")
+                if _is_timeout_error(e):
+                    # Read timeout terjadi SETELAH request dikirim ke Telegram; server Telegram
+                    # kemungkinan besar tetap menerbitkan Rich Post. Jangan return None agar
+                    # caller tidak jatuh ke fallback legacy (mencegah postingan double).
+                    return {"_timed_out": True, "_error": str(e)}, str(e), None
+                # Retry 1x pada transient network/SSL reset sebelum menyerah
+                if attempt + 1 < max_transient_tries:
+                    await asyncio.sleep(1.5)
+                    continue
+                return None, str(e), None
+        return None, "Max retries exceeded", None
+
+    res_msg, err_msg, err_code = await _attempt_send(payload)
     if res_msg:
         return res_msg
 
-    # Safety net: jika Telegram masih menolak karena URL konten HTTP, ulangi sekali
-    # tanpa semua foto URL HTTP (tetap pertahankan video & file lokal attach://).
-    if err_msg and any(
-        tok in err_msg.lower()
-        for tok in ("failed to get http url content", "wrong type of the web page content", "webpage_curl_failed")
-    ):
-        logger.warning("sendRichMessage: retrying without external HTTP photo URLs...")
-        fallback_payload = _build_filtered_payload(set(), allowed_http_urls=set())
-        res_retry, _ = await _attempt_send(fallback_payload)
+    _LAST_RICH_POST_ERROR = f"HTTP {err_code}: {err_msg}" if err_code else str(err_msg or "")
+
+    # Fatal permission / chat errors cannot be fixed by simplifying Rich Post media
+    err_low = str(err_msg or "").lower()
+    fatal_perm = any(
+        tok in err_low
+        for tok in ("chat not found", "bot was kicked", "not enough rights", "have no rights", "chat_write_forbidden", "unauthorized")
+    )
+    if fatal_perm:
+        return None
+
+    seen_sigs = {json.dumps(payload, sort_keys=True)}
+    candidates: List[Tuple[str, Dict[str, Any], bool]] = []
+
+    # 1. URL HTTP error: drop semua URL HTTP eksternal (tetap pertahankan file lokal)
+    if any(tok in err_low for tok in ("failed to get http url content", "wrong type of the web page content", "webpage_curl_failed")):
+        candidates.append((
+            "without external HTTP photo URLs",
+            _build_filtered_payload(set(), allowed_http_urls=set()),
+            True,
+        ))
+
+    # 2. HTTP 400 recovery sambil tetap mempertahankan 1 card Rich Post
+    if err_code == 400:
+        has_variants = len(_normalize_video_variants(video_file_id, video_variants)) > 1
+        # 2a. Hanya banner + video (tanpa remote still / poster)
+        candidates.append((
+            "with banner only",
+            _build_filtered_payload(failed_urls, allowed_http_urls=set(), include_banner=True, include_poster=False, include_variants=True),
+            False,
+        ))
+        # 2b. Hanya video utama (tanpa secondary video variants yang mungkin ditolak Telegram)
+        if has_variants:
+            candidates.append((
+                "with primary video only",
+                _apply_attaches(_build_filtered_payload(
+                    failed_urls,
+                    allowed_http_urls=set(url_to_attach.keys()),
+                    include_banner=True,
+                    include_poster=True,
+                    include_variants=False,
+                )),
+                False,
+            ))
+        # 2c. Video utama + HTML card lengkap tanpa gambar slideshow
+        candidates.append((
+            "with primary video and HTML card only",
+            _build_filtered_payload(failed_urls, allowed_http_urls=set(), include_banner=False, include_poster=False, include_variants=False),
+            False,
+        ))
+
+    for desc, cand, force_retry in candidates:
+        sig = json.dumps(cand, sort_keys=True)
+        if not force_retry and sig in seen_sigs:
+            continue
+        seen_sigs.add(sig)
+        logger.warning(f"sendRichMessage: retrying {desc}...")
+        res_retry, retry_err, retry_code = await _attempt_send(cand)
         if res_retry:
+            _LAST_RICH_POST_ERROR = ""
             return res_retry
+        _LAST_RICH_POST_ERROR = f"HTTP {retry_code}: {retry_err}" if retry_code else str(retry_err or "")
 
     return None
 

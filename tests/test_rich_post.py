@@ -550,6 +550,123 @@ class TestRichArticlePost(unittest.TestCase):
         self.assertTrue(res.get("_timed_out"))
         self.assertIsNone(res.get("message_id"))
 
+    def test_async_send_retries_transient_connection_reset_then_succeeds(self):
+        """Transient ConnectionResetError / HTTP 502 must retry once and succeed as Rich Post."""
+        import json
+        from unittest.mock import patch
+        from bot.services.metadata.rich_post import async_send_rich_article_post
+
+        attempts = 0
+
+        class _FakeResp:
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+            def read(self): return json.dumps({"ok": True, "result": {"message_id": 1002}}).encode()
+
+        def _fake_urlopen(req, timeout=30):
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                raise ConnectionResetError("Connection reset by peer")
+            return _FakeResp()
+
+        meta = {"title": "Yang Patah Tumbuh, Yang Hilang Berganti", "year": 2022}
+        with patch("urllib.request.urlopen", side_effect=_fake_urlopen), \
+             patch("asyncio.sleep", return_value=None):
+            res = asyncio.run(async_send_rich_article_post(
+                bot_token="123:ABC",
+                chat_id="@film_indonesia1",
+                metadata=meta,
+                watermark="@film_indonesia1",
+                video_file_id="vid_ypt_1080",
+            ))
+        self.assertEqual(res, {"message_id": 1002})
+        self.assertEqual(attempts, 2)
+
+    def test_async_send_recovers_http_400_by_simplifying_media_variants(self):
+        """If Telegram rejects full slideshow/variants with HTTP 400, progressively simplify within Rich Post."""
+        import json
+        import tempfile
+        import urllib.error
+        from io import BytesIO
+        from unittest.mock import patch
+        from bot.services.metadata.rich_post import async_send_rich_article_post
+
+        calls = []
+
+        class _FakeResp:
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+            def read(self): return json.dumps({"ok": True, "result": {"message_id": 1003}}).encode()
+
+        def _fake_urlopen(req, timeout=30):
+            calls.append(req.data)
+            if len(calls) <= 2:
+                raise urllib.error.HTTPError(
+                    req.full_url, 400, "Bad Request", {},
+                    BytesIO(b'{"ok":false,"error_code":400,"description":"Bad Request: MEDIA_INVALID"}')
+                )
+            return _FakeResp()
+
+        with tempfile.NamedTemporaryFile(suffix=".jpg", delete=False) as b_tmp, \
+             tempfile.NamedTemporaryFile(suffix=".jpg", delete=False) as p_tmp:
+            b_tmp.write(b"\xff\xd8\xff\xe0banner")
+            p_tmp.write(b"\xff\xd8\xff\xe0poster")
+            b_path, p_path = b_tmp.name, p_tmp.name
+
+        try:
+            meta = {"title": "Yang Patah Tumbuh, Yang Hilang Berganti", "year": 2022}
+            variants = [
+                {"quality": "1080p", "file_id": "vid_1080"},
+                {"quality": "720p", "file_id": "vid_720"},
+                {"quality": "480p", "file_id": "vid_480"},
+            ]
+            with patch("urllib.request.urlopen", side_effect=_fake_urlopen):
+                res = asyncio.run(async_send_rich_article_post(
+                    bot_token="123:ABC",
+                    chat_id="@film_indonesia1",
+                    metadata=meta,
+                    watermark="@film_indonesia1",
+                    video_file_id="vid_1080",
+                    banner_path=b_path,
+                    poster_path=p_path,
+                    video_variants=variants,
+                ))
+            self.assertEqual(res, {"message_id": 1003})
+            self.assertEqual(len(calls), 3)
+        finally:
+            for p in (b_path, p_path):
+                if os.path.exists(p):
+                    os.remove(p)
+
+    def test_async_send_stops_immediately_on_fatal_permission_error(self):
+        """Fatal permission errors must not spam retries."""
+        import urllib.error
+        from io import BytesIO
+        from unittest.mock import patch
+        from bot.services.metadata.rich_post import async_send_rich_article_post, get_last_rich_post_error
+
+        calls = []
+
+        def _fake_urlopen(req, timeout=30):
+            calls.append(1)
+            raise urllib.error.HTTPError(
+                req.full_url, 400, "Bad Request", {},
+                BytesIO(b'{"ok":false,"error_code":400,"description":"Bad Request: not enough rights to send text messages"}')
+            )
+
+        with patch("urllib.request.urlopen", side_effect=_fake_urlopen):
+            res = asyncio.run(async_send_rich_article_post(
+                bot_token="123:ABC",
+                chat_id="@film_indonesia1",
+                metadata={"title": "Test", "year": 2022},
+                watermark="@film_indonesia1",
+                video_file_id="vid_1",
+            ))
+        self.assertIsNone(res)
+        self.assertEqual(len(calls), 1)
+        self.assertIn("not enough rights", get_last_rich_post_error())
+
 
 if __name__ == "__main__":
     unittest.main()

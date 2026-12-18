@@ -305,9 +305,20 @@ class TMDbService:
             if pool and self._pick_best_from_pool(pool, query, year, is_series)[0]:
                 return pool
 
+        # Judul panjang (>= 4 kata) dengan tanda baca/subjudul berbeda: coba potongan awal 3 kata.
+        norm_tokens = normalize_title_for_match(query).split()
+        if len(norm_tokens) >= 4:
+            half_phrase = " ".join(norm_tokens[:max(3, len(norm_tokens) // 2)])
+            phrase_params = {"query": half_phrase, "language": "id-ID", "include_adult": "false"}
+            if year:
+                phrase_params[year_key] = int(year)
+            _add(endpoint, self._http_get(endpoint, phrase_params))
+            if pool and self._pick_best_from_pool(pool, query, year, is_series)[0]:
+                return pool
+
         # Typo ejaan: TMDb sangat literal ("Pengadi Setan" -> 0 hasil).
         # Cari per kata kunci terpanjang lalu skor ulang seluruh kandidat.
-        words = [w for w in normalize_title_for_match(query).split() if len(w) >= 4]
+        words = [w for w in norm_tokens if len(w) >= 4]
         for word in sorted(set(words), key=len, reverse=True)[:2]:
             word_years = [int(year), None] if year else [None]
             for wy in word_years:

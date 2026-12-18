@@ -267,6 +267,19 @@ class TestSmartSearchAndFuzzyMatching(unittest.TestCase):
         self.assertFalse(is_invalid_movie_title("Agak Laen"))
         self.assertFalse(is_invalid_movie_title("Pengabdi Setan"))
         self.assertFalse(is_invalid_movie_title("Suzzanna Santet Dosa Di Atas Dosa"))
+        self.assertFalse(is_invalid_movie_title("Yang.Patah.Tumbuh.Yang.Hilang.Berganti.2022"))
+        # Judul panjang (>85 karakter) tanpa tahun di argumen title tetap valid jika bukan kalimat chat
+        self.assertFalse(is_invalid_movie_title(
+            "Yang Patah Tumbuh Yang Hilang Berganti Bagian Kedua Perjalanan Menuju Senja Abadi Di Kota Tua"
+        ))
+        self.assertFalse(is_invalid_movie_title(
+            "Judul Panjang Tanpa Tahun Di Dalam Title Itu Sendiri Tapi Caption Punya Tahun Rilis",
+            caption="🎬 Judul Film (2022)\n🗓️ Tahun : 2022"
+        ))
+        # Kalimat percakapan / pengumuman panjang tetap ditolak
+        self.assertTrue(is_invalid_movie_title(
+            "Mohon maaf guys admin baru saja memperbarui server bot hari ini silakan tunggu informasi selanjutnya dari kami ya terima kasih"
+        ))
 
     def test_purge_invalid_catalog_entries(self):
         conn = self.cache._conn()
